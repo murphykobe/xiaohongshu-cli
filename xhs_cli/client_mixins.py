@@ -13,7 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from .constants import CREATOR_HOST, HOME_URL, UPLOAD_HOST, USER_AGENT
+from .constants import HOME_URL, UPLOAD_HOST, USER_AGENT
 from .cookies import (
     cache_note_context,
     cookies_to_string,
@@ -544,7 +544,14 @@ class CreatorEndpointsMixin:
             "source": "web",
         })
         permit = data["uploadTempPermits"][0]
-        return {"fileId": permit["fileIds"][0], "token": permit["token"]}
+        return {
+            "fileId": permit["fileIds"][0],
+            "token": permit["token"],
+            "uploadAddr": permit.get("uploadAddr", ""),
+        }
+
+    def get_video_upload_permit(self, count: int = 1) -> dict[str, str]:
+        return self.get_upload_permit(file_type="video", count=count)
 
     def upload_file(
         self,
@@ -552,11 +559,13 @@ class CreatorEndpointsMixin:
         token: str,
         file_path: str,
         content_type: str | None = None,
+        upload_addr: str | None = None,
     ) -> None:
         with open(file_path, "rb") as f:
             file_data = f.read()
 
-        url = f"{UPLOAD_HOST}/{file_id}"
+        host = f"https://{upload_addr}" if upload_addr else UPLOAD_HOST
+        url = f"{host}/{file_id}"
         content_type = content_type or mimetypes.guess_type(file_path)[0] or "application/octet-stream"
         resp = self._request_with_retry(
             "PUT",
@@ -570,6 +579,23 @@ class CreatorEndpointsMixin:
         if resp.status_code >= 400:
             raise XhsApiError(f"Upload failed: {resp.status_code} {resp.reason_phrase}")
 
+    def upload_video(
+        self,
+        file_id: str,
+        token: str,
+        file_path: str,
+        content_type: str | None = None,
+        upload_addr: str | None = None,
+    ) -> None:
+        content_type = content_type or mimetypes.guess_type(file_path)[0] or "video/mp4"
+        self.upload_file(
+            file_id,
+            token,
+            file_path,
+            content_type=content_type,
+            upload_addr=upload_addr,
+        )
+
     def create_image_note(
         self,
         title: str,
@@ -579,6 +605,50 @@ class CreatorEndpointsMixin:
         is_private: bool = False,
     ) -> Any:
         images = [{"file_id": fid, "metadata": {"source": -1}} for fid in image_file_ids]
+        return self._post_note(
+            note_type="normal",
+            title=title,
+            desc=desc,
+            topics=topics,
+            is_private=is_private,
+            image_info={"images": images},
+            video_info=None,
+        )
+
+    def create_video_note(
+        self,
+        title: str,
+        desc: str,
+        video_file_id: str,
+        cover_file_id: str | None = None,
+        topics: list[dict[str, str]] | None = None,
+        is_private: bool = False,
+    ) -> Any:
+        video_info = {"file_id": video_file_id, "metadata": {"source": -1}}
+        image_info: dict[str, Any] | None = None
+        if cover_file_id:
+            image_info = {"images": [{"file_id": cover_file_id, "metadata": {"source": -1}}]}
+        return self._post_note(
+            note_type="video",
+            title=title,
+            desc=desc,
+            topics=topics,
+            is_private=is_private,
+            image_info=image_info,
+            video_info=video_info,
+        )
+
+    def _post_note(
+        self,
+        *,
+        note_type: str,
+        title: str,
+        desc: str,
+        topics: list[dict[str, str]] | None,
+        is_private: bool,
+        image_info: dict[str, Any] | None,
+        video_info: dict[str, Any] | None,
+    ) -> Any:
         business_binds = {
             "version": 1,
             "noteId": 0,
@@ -588,24 +658,21 @@ class CreatorEndpointsMixin:
         }
         data = {
             "common": {
-                "type": "normal",
+                "type": note_type,
                 "title": title,
                 "note_id": "",
                 "desc": desc,
                 "source": '{"type":"web","ids":"","extraInfo":"{\\"subType\\":\\"official\\"}"}',
-                "business_binds": json.dumps(business_binds),
+                "business_binds": json.dumps(business_binds, ensure_ascii=False),
                 "ats": [],
                 "hash_tag": topics or [],
                 "post_loc": {},
                 "privacy_info": {"op_type": 1, "type": 1 if is_private else 0},
             },
-            "image_info": {"images": images},
-            "video_info": None,
+            "image_info": image_info,
+            "video_info": video_info,
         }
-        return self._main_api_post("/web_api/sns/v2/note", data, {
-            "origin": CREATOR_HOST,
-            "referer": f"{CREATOR_HOST}/",
-        })
+        return self._creator_post("/web_api/sns/v2/note", data)
 
     def delete_note(self, note_id: str) -> dict[str, Any]:
         try:
