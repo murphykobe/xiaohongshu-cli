@@ -1,5 +1,6 @@
-"""Creator commands: post, my-notes, delete."""
+"""Creator commands: post, post-video, my-notes, delete."""
 
+import os
 import re
 
 import click
@@ -49,7 +50,12 @@ def post(
         for img_path in images:
             print_info(f"Uploading {img_path}...")
             permit = client.get_upload_permit()
-            client.upload_file(permit["fileId"], permit["token"], img_path)
+            client.upload_file(
+                permit["fileId"],
+                permit["token"],
+                img_path,
+                upload_addr=permit.get("uploadAddr"),
+            )
             file_ids.append(permit["fileId"])
             print_success(f"Uploaded: {img_path}")
 
@@ -79,6 +85,97 @@ def post(
         ctx,
         action=_publish,
         render=lambda _data: print_success(f"Note published: {title}" + (" (private)" if is_private else "")),
+        as_json=as_json,
+        as_yaml=as_yaml,
+    )
+
+
+SUPPORTED_VIDEO_EXTS = {".mp4", ".mov"}
+
+
+@click.command("post-video")
+@click.option("--title", required=True, help="Video note title")
+@click.option("--body", required=True, help="Video note body text")
+@click.option("--video", required=True, help="Video file path (.mp4 / .mov)")
+@click.option("--cover", default=None, help="Cover image file path (optional)")
+@click.option("--topic", "topics_flag", multiple=True, help="Topic(s)/hashtag(s) to search and attach")
+@click.option("--private", "is_private", is_flag=True, help="Publish as private note")
+@structured_output_options
+@click.pass_context
+def post_video(
+    ctx,
+    title: str,
+    body: str,
+    video: str,
+    cover: str | None,
+    topics_flag: tuple[str, ...],
+    is_private: bool,
+    as_json: bool,
+    as_yaml: bool,
+):
+    """Publish a video note."""
+    if not os.path.exists(video):
+        raise click.BadParameter(f"Video file not found: {video}", param_hint="--video")
+    ext = os.path.splitext(video)[1].lower()
+    if ext not in SUPPORTED_VIDEO_EXTS:
+        raise click.BadParameter(
+            f"Unsupported video format {ext!r}. Supported: {', '.join(sorted(SUPPORTED_VIDEO_EXTS))}",
+            param_hint="--video",
+        )
+    if cover and not os.path.exists(cover):
+        raise click.BadParameter(f"Cover image not found: {cover}", param_hint="--cover")
+
+    def _publish(client):
+        print_info(f"Uploading video {video}...")
+        video_permit = client.get_video_upload_permit()
+        client.upload_video(
+            video_permit["fileId"],
+            video_permit["token"],
+            video,
+            upload_addr=video_permit.get("uploadAddr"),
+        )
+        print_success(f"Uploaded video: {video}")
+
+        cover_file_id = None
+        if cover:
+            print_info(f"Uploading cover {cover}...")
+            cover_permit = client.get_upload_permit()
+            client.upload_file(
+                cover_permit["fileId"],
+                cover_permit["token"],
+                cover,
+                upload_addr=cover_permit.get("uploadAddr"),
+            )
+            cover_file_id = cover_permit["fileId"]
+            print_success(f"Uploaded cover: {cover}")
+
+        body_hashtags = extract_hashtags(body)
+        all_topics = list(topics_flag) + body_hashtags
+        unique_topics = list(dict.fromkeys(all_topics))
+        if len(unique_topics) > 10:
+            print_info(f"Found {len(unique_topics)} topics, using first 10")
+            unique_topics = unique_topics[:10]
+
+        resolved_topics = []
+        for t in unique_topics:
+            topic_data = client.search_topics(t)
+            resolved_topics.extend(select_topic_payload(topic_data, t))
+
+        return client.create_video_note(
+            title=title,
+            desc=body,
+            video_file_id=video_permit["fileId"],
+            cover_file_id=cover_file_id,
+            topics=resolved_topics,
+            is_private=is_private,
+        )
+
+    handle_command(
+        ctx,
+        action=_publish,
+        render=lambda _data: print_success(
+            f"Video note published: {title}" + (" (private)" if is_private else "")
+        ),
         as_json=as_json,
         as_yaml=as_yaml,
     )
